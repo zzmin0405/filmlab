@@ -40,3 +40,18 @@ ux-review/
 !Alpine-Lake.png
 .env
 .env.*
+
+# 로컬 선별 기록, 내보내기, 선택 모델
+flags.json
+*.onnx
+*.download
+*.heic
+*.avif
+*.bmp
+*.gif
+*.xmp
+*.psd
+*.jpe
+*.hif
+*.pef
+*.srw

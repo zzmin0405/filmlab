@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import hashlib
 import io
 import math
@@ -8,11 +9,17 @@ import shutil
 import tempfile
 
 from crop_tools import FULL, crop_pixels
+from color_match import apply_match
+from film_effects import apply_film_effects
+from film_negative import NEGATIVES, build_negative_looks, develop_negative, meter_scene
+from film_stocks import apply_film_stock, build_film_stocks
+from film_texture import grain_film, soften_film
+from sony_lens import parse_sony_lens, sony_lens_correct
 
 import cv2
 import numpy as np
 import rawpy
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image, ImageCms, ImageFilter, ImageOps
 
 RAW_EXT = {'.arw', '.dng', '.nef', '.cr2', '.cr3', '.raf', '.rw2', '.orf'}
 EXT = RAW_EXT | {'.jpg', '.jpeg', '.png', '.tif', '.tiff'}
@@ -44,6 +51,17 @@ class Settings:
     horizontal: float = 0
     crop_box: tuple = FULL
     crop_ratio: str = 'Free'
+    lens_auto: bool = True
+    halation: float = 0
+    halation_radius: float = 25
+    halation_threshold: float = 85
+    halation_hue: float = 25
+    bloom: float = 0
+    bloom_radius: float = 40
+    highlight_rolloff: float = 0
+    auto_before: dict | None = None
+    color_match: dict | None = None
+    match_strength: float = 100
 
 COLORS = {'빨강':0, '주황':30, '노랑':60, '초록':120, '청록':180, '파랑':224, '보라':270, '마젠타':320}
 NEUTRAL_CURVE=(0,25,50,75,100)
@@ -152,6 +170,13 @@ def geometry_map(size,s):
     nw,nh=max(2,math.floor(right*lo)-2),max(2,math.floor(bottom*lo)-2)
     crop=np.array([[1,0,(nw-1)/2-cx],[0,1,(nh-1)/2-cy],[0,0,1]],dtype=np.float64)
     return crop@matrix,(nw,nh)
+
+def prepare_edit_linear(path,settings):
+    linear=load_linear(path)
+    if settings.lens_auto:
+        linear=sony_lens_correct(linear,parse_sony_lens(path))
+    return apply_geometry(linear,settings)
+
 
 def apply_geometry(linear,s):
     h,w=linear.shape[:2];mat,size=geometry_map((w,h),s)
@@ -281,6 +306,30 @@ LEICA_LOOKS = {
                              mixer={'파랑':(-26,4,-4),'초록':(13,-12,-1)}),
 }
 
+# Slugs are also the stable look IDs stored in per-photo edit history.
+CLIPABAY_NAMES = {
+    'warm_film': '웜 필름', 'teal_and_orange': '틸 & 오렌지',
+    'cool_morning': '서늘한 아침', 'golden_hour': '골든 아워',
+    'faded_matte': '페이드 매트', 'forest_moody': '무디 포레스트',
+    'classic_bw': '클래식 흑백', 'noir_bw': '누아르 흑백',
+    'vintage_70s': '빈티지 70s', 'bleach_bypass': '블리치 바이패스',
+    'clean_punch': '클린 펀치', 'night_blue': '나이트 블루',
+    'soft_pastel': '소프트 파스텔', 'neon_night': '네온 나이트',
+    'rich_slide': '리치 슬라이드', 'sepia': '세피아',
+}
+CLIPABAY_LOOKS = {name: Settings(look=slug) for slug, name in CLIPABAY_NAMES.items()}
+FILM_STOCKS = build_film_stocks(Settings)
+NEGATIVE_LOOKS = build_negative_looks(Settings)
+
+
+@lru_cache(maxsize=4)
+def clipabay_filter(slug):
+    """Load the publisher's display-space RGB cube, red index varying fastest."""
+    with np.load(Path(__file__).with_name('assets') / 'clipabay.npz', allow_pickle=False) as pack:
+        cube = pack[slug]
+    return ImageFilter.Color3DLUT(cube.shape[0], cube.reshape(-1, 3))
+
+
 def load_linear(path, edge=None, half=None):
     path = Path(path)
     if path.suffix.lower() not in EXT:
@@ -331,7 +380,7 @@ def embedded_rgb(raw):
     except (rawpy.LibRawError,OSError,ValueError):
         return None
 
-def photo_tile(path):
+def photo_tile(path,size=(44,35)):
     path=Path(path)
     if path.suffix.lower() in RAW_EXT:
         with rawpy.imread(os.fspath(path)) as raw:
@@ -343,10 +392,14 @@ def photo_tile(path):
                 im=im.transpose(Image.Transpose.ROTATE_90 if flip==5 else Image.Transpose.ROTATE_270)
             elif flip==3:
                 im=im.transpose(Image.Transpose.ROTATE_180)
-        else:im=Image.fromarray(render(load_linear(path,edge=240),Settings()))
+        else:im=Image.fromarray(render(load_linear(path,edge=max(240,*size)),Settings()))
     else:
-        with Image.open(path) as source:im=ImageOps.exif_transpose(source).convert('RGB')
-    pad=Image.new('RGB',(44,35),'#181a1e')
+        with Image.open(path) as source:
+            source.draft('RGB',(max(size)*2,)*2)
+            im=ImageOps.exif_transpose(source)
+            im.thumbnail(size,Image.Resampling.LANCZOS)
+            im=im.convert('RGB')
+    pad=Image.new('RGB',size,'#181a1e')
     im.thumbnail(pad.size,Image.Resampling.LANCZOS)
     pad.paste(im,((pad.width-im.width)//2,(pad.height-im.height)//2))
     return pad
@@ -412,37 +465,58 @@ def _grain_field(h, w, settings, seed):
     return cv2.resize(rng.standard_normal((gh,gw), dtype=np.float32), (w,h),
                       interpolation=cv2.INTER_LINEAR) * 1.25
 
+def _clipabay(pixels,look):
+    return np.array(Image.fromarray(pixels).filter(clipabay_filter(look)))
+
 def render(linear, s, seed=127, tone=None, output_sharpen=False, aligned=False):
     if not aligned:linear=apply_geometry(linear,s)
+    negative = s.look in NEGATIVES
+    if negative:
+        # 미리보기는 전체를 그린 뒤 자르고, 내보내기와 1:1은 이미 자른 배열이 들어온다.
+        sample = linear
+        if not aligned and s.crop_box!=FULL:
+            h,w=linear.shape[:2]
+            x,y,r,b=crop_pixels((w,h),s.crop_box,CROP_RATIOS.get(s.crop_ratio))
+            sample=linear[y:b,x:r]
+        scene=meter_scene(sample,tone if s.profile=='Standard' else None)
+        if scene.glow < 1:
+            s=replace(s,halation=s.halation*scene.glow,bloom=s.bloom*scene.glow)
     a = np.maximum(linear * (2.0 ** s.exposure), 0)
     a *= np.array([2**(s.temp/175 + s.tint/320), 2**(-s.tint/185),
                    2**(-s.temp/175+s.tint/320)], dtype=np.float32)
-    a = srgb_encode(a)
-    if tone is not None and s.profile=='Standard':
-        a=apply_standard_color(a,tone)
-    l = cv2.transform(a, np.array([[.2126,.7152,.0722]],np.float32))
-    q = np.clip(l, 0, 1)
+    if negative:
+        a=develop_negative(a,s.look,scene)
+    else:
+        a = srgb_encode(a)
+        if tone is not None and s.profile=='Standard':
+            a=apply_standard_color(a,tone)
+    q = cv2.transform(a, np.array([[.2126,.7152,.0722]],np.float32))
+    np.clip(q, 0, 1, out=q)
     shadow_mask = (1-q)**2*np.sqrt(q)
     light_mask = q*q*(.35+.65*q)
     a += (shadow_mask*(s.shadows*.005) + light_mask*(s.highlights*.0027))[:,:,None]
+    del shadow_mask, light_mask
     if s.whites or s.blacks:
         white=np.maximum(0,(q-.55)/.45)**1.4
         black=np.maximum(0,(.40-q)/.40)**1.3
         a += (white*s.whites*.0019 + black*s.blacks*.0019)[:,:,None]
+        del white, black
     a += (((q-.5) * (1 - np.abs(q-.5))) * (s.contrast*.008))[:,:,None]
     if s.look in {'Mono','FujiAcros'}:
         weights = [[.37,.57,.06]] if s.look=='FujiAcros' else [[.31,.52,.17]]
         m = cv2.transform(a,np.array(weights,np.float32))
         a[:] = m[:,:,None]
+        del m
         if s.look=='FujiAcros':
             a[:,:,0] -= .005*(1-q)
             a[:,:,2] += .005*(1-q)
     else:
-        l2 = cv2.transform(a,np.array([[.2126,.7152,.0722]],np.float32))
         if s.saturation:
+            l2 = cv2.transform(a,np.array([[.2126,.7152,.0722]],np.float32))
             factor = max(0, 1 + s.saturation/100)
             a *= factor
             a += (l2 * (1-factor))[:,:,None]
+            del l2
         if s.look == 'Soft':
             a[:,:,1] -= (.004 * (1-q))
             a[:,:,2] -= (.014 * q)
@@ -456,6 +530,7 @@ def render(linear, s, seed=127, tone=None, output_sharpen=False, aligned=False):
             a[:,:,0] += green*(.15 if gold else .10) + q*(.013 if gold else .005)
             a[:,:,1] -= green*(.10 if gold else .07)
             a[:,:,2] -= blue*(.13 if gold else .07) + q*(.020 if gold else .009)
+            del green, blue
         if s.look=='LeicaClassic':
             a[:,:,0]+=.008*q
             a[:,:,2]-=.011*q
@@ -464,6 +539,8 @@ def render(linear, s, seed=127, tone=None, output_sharpen=False, aligned=False):
             a[:,:,0]-=cool*.95
             a[:,:,1]+=cool*.60
             a[:,:,2]+=cool*.82
+            del cool
+    a=apply_film_stock(a,s.look)
     if s.fade:
         a += (s.fade * .0020 * (1-q)**2)[:,:,None]
     if s.mixer and s.look not in {'Mono','FujiAcros'}:
@@ -480,22 +557,51 @@ def render(linear, s, seed=127, tone=None, output_sharpen=False, aligned=False):
             mask=np.clip(1-np.abs(y-.52)*1.9,0,1)
             bump+=(y-cv2.GaussianBlur(y,(0,0),max(.6,4.2*scale)))*mask*(s.clarity*.009)
         a+=bump[:,:,None]
-    if s.softness:
-        scale=max(a.shape[:2])/1700
+        del y, bump
+    effects=bool(s.halation or s.bloom or s.highlight_rolloff)
+    clipabay=s.look in CLIPABAY_NAMES
+    frame=a
+    frame_luma=q
+    if (effects or negative) and not aligned and s.crop_box!=FULL:
+        # 편집 화면은 나중에 자르므로, 프레임 밖 광원이 안으로 번지지 않게 한다.
+        h,w=a.shape[:2]
+        x,y,r,b=crop_pixels((w,h),s.crop_box,CROP_RATIOS.get(s.crop_ratio))
+        frame=a[y:b,x:r]
+        frame_luma=q[y:b,x:r]
+    scale=max(frame.shape[:2])/1700
+    if negative:
+        soften_film(frame,s.softness,scale)
+    elif s.softness:
         sigma=max(.26, (.45+s.softness*.018)*scale)
-        blur=cv2.GaussianBlur(a,(0,0),sigma)
+        blur=cv2.GaussianBlur(frame,(0,0),sigma)
         mix=min(.92, s.softness*.013)
-        cv2.addWeighted(a,1-mix,blur,mix,0,dst=a)
+        cv2.addWeighted(frame,1-mix,blur,mix,0,dst=frame)
+        del blur
+    if effects:
+        if clipabay:
+            # 흑백 LUT를 포함해 룩의 색을 먼저 만든 뒤 광원에 붉은 번짐을 더한다.
+            pixels=(np.clip(a,0,1)*255+.5).astype(np.uint8)
+            np.multiply(_clipabay(pixels,s.look),1/255,out=a,dtype=np.float32)
+            del pixels
+        apply_film_effects(frame,s,scale)
     if output_sharpen:
         # A light, final-size pass before grain, so edge sharpening does not amplify the grain.
         blur=cv2.GaussianBlur(a,(0,0),.65)
         cv2.addWeighted(a,1.14,blur,-.14,0,dst=a)
-    if s.grain:
-        h,w=a.shape[:2]
+        del blur
+    if negative:
+        grain_film(frame,s.grain,s.grain_size,scale,seed)
+    elif s.grain:
+        h,w=frame.shape[:2]
         field=_grain_field(h,w,s,seed)
-        weight = .44 + .56*np.clip(1-np.abs(q-.46)*1.5,0,1)
-        a += (field * weight * (s.grain*.00062))[:,:,None]
-    return (np.clip(a,0,1)*255+.5).astype(np.uint8)
+        weight = .44 + .56*np.clip(1-np.abs(frame_luma-.46)*1.5,0,1)
+        frame += (field * weight * (s.grain*.00062))[:,:,None]
+    pixels = (np.clip(a,0,1)*255+.5).astype(np.uint8)
+    if clipabay and not effects:
+        pixels = _clipabay(pixels,s.look)
+    if s.color_match and s.match_strength:
+        return apply_match(pixels,s.color_match,s.match_strength)
+    return pixels
 
 def apply_mixer(rgb, mixer):
     clean={k:np.clip(np.asarray(v,dtype=np.float32),-100,100) for k,v in mixer.items()
@@ -552,7 +658,7 @@ def export_one(src, output, settings, options=None):
     if src.resolve() == output.resolve() or output.exists():
         raise FileExistsError('원본 또는 기존 파일은 덮어쓰지 않아요.')
     tone=reference_lut(src) if settings.profile=='Standard' else None
-    linear=apply_geometry(load_linear(src),settings)
+    linear=prepare_edit_linear(src,settings)
     h,w=linear.shape[:2]
     x,y,a,b=crop_pixels((w,h),settings.crop_box,CROP_RATIOS.get(settings.crop_ratio))
     if (x,y,a,b)!=(0,0,w,h):linear=linear[y:b,x:a]

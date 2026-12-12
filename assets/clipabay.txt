@@ -1,0 +1,15 @@
+Clipabay Free LUTs by Black Ribbon Studios
+Creator page: https://clipabay.com/free-luts
+Source archive: https://clipabay.com/downloads/clipabay-free-luts.zip
+Source ZIP SHA-256: fda079f1905d154f8b6a9351fcdfd9d50354552cd47cc5b29b202328cacfdd0b
+
+FilmLab stores the original 33-point RGB grids as compressed float32 arrays.
+Input: display-encoded Rec.709 / sRGB. Grid axes: blue, green, red; values: RGB.
+
+CC0 1.0 Universal (public domain dedication)
+
+To the extent possible under law, Black Ribbon Studios has waived all copyright and related or
+neighbouring rights to the files in this pack. You can copy, modify, distribute and use them,
+even for commercial purposes, all without asking permission. No credit needed.
+
+Full legal text: https://creativecommons.org/publicdomain/zero/1.0/legalcode
